@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"log"
@@ -9,10 +10,113 @@ import (
 	"strings"
 )
 
+const maxBodySize = 10 * 1024 * 1024 // 10 MB
+// Created a constant for the maximum body size to avoid magic numbers in the code
+
+// Created Bad Request function to avoid code duplication, since we have multiple places where we send a 400 Bad Request response
+func writeBadRequest(conn net.Conn) {
+	body := "Bad Request"
+	response := fmt.Sprintf("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	if _, err := conn.Write([]byte(response)); err != nil {
+		log.Println("Write error:", err)
+	}
+}
+
+// Created OK Response function to avoid code duplication, since we have multiple places where we send a 200 OK response
+func writeOKResponse(conn net.Conn) {
+	body := "Hello, World!"
+	response := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	if _, err := conn.Write([]byte(response)); err != nil {
+		log.Println("Write error:", err)
+	}
+}
+
+// Creating Request struct to hold the parsed request data
+type Request struct {
+	Method  string
+	Path    string
+	Version string
+	Headers map[string]string
+	Body    []byte
+}
+
+// Function to parse the request and return a Request struct
+func parseRequest(received []byte) (*Request, int, error) {
+	headerEnd := bytes.Index(received, []byte("\r\n\r\n"))
+	// Find the end of the headers in the received data
+	if headerEnd == -1 {
+		return nil, 0, fmt.Errorf("malformed request: no header-body separator found")
+	}
+
+	lines := strings.Split(string(received[:headerEnd]), "\r\n")
+	// lines[0] is the request line, lines[1:] are the headers; body handled separately
+
+	requestParts := strings.Fields(lines[0])
+	// Split the request line into its components: method, path, and version
+	if len(requestParts) != 3 {
+		return nil, 0, fmt.Errorf("malformed request: invalid request line: %s", lines[0])
+	}
+
+	// Parse headers into a map
+	headers := make(map[string]string)
+	for _, line := range lines[1:] {
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			log.Printf("Skipping malformed header line: %s\n", line)
+			continue
+		}
+		// Split the header line into key and value, using ":" as the delimiter
+		key := strings.ToLower(strings.TrimSpace(parts[0]))
+		value := strings.TrimSpace(parts[1])
+		headers[key] = value
+	}
+
+	// Return the parsed request, the index of the end of the headers, and nil error
+	return &Request{
+		Method:  requestParts[0],
+		Path:    requestParts[1],
+		Version: requestParts[2],
+		Headers: headers,
+	}, headerEnd + 4, nil
+	// headerEnd + 4 is the index of the start of the body, which is after the "\r\n\r\n" sequence
+	// & takes the address of the Request struct, returning a pointer to it
+	// any field that is not set will be initialized to its zero value, which is nil for slices and maps
+}
+
+func readBody(conn net.Conn, req *Request, have []byte) error {
+	// conn is the connection to the client, req is a pointer to the parsed request, have is the data we have received so far after the headers
+	contentLength := 0
+	if value, ok := req.Headers["content-length"]; ok {
+		// we are finding the content-length header in the request headers map, if it exists, we will parse it as an integer
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("malformed request: invalid Content-Length header: %s", value)
+		}
+		contentLength = n
+	}
+
+	if contentLength < 0 || contentLength > maxBodySize {
+		return fmt.Errorf("malformed request: invalid Content-Length header: %d", contentLength)
+	}
+
+	body := make([]byte, contentLength)
+	n := copy(body, have)
+	// Copy the data we have received so far into the body slice
+	// copy so the body owns its memory and doesn't alias received
+	if n < contentLength {
+		_, err := io.ReadFull(conn, body[n:])
+		// Read the remaining data from the connection into the body slice
+		if err != nil {
+			return fmt.Errorf("reading request body: %v", err)
+		}
+	}
+	req.Body = body
+	return nil
+}
+
 func main() {
 
 	// Create a TCP listener on port 8080
-
 	listener, err := net.Listen("tcp", ":8080")
 
 	if err != nil {
@@ -41,8 +145,8 @@ func main() {
 	// LocalAddr() corresponds to the port number
 
 	// Create a buffer to hold incoming data from the client
-
 	buf := make([]byte, 1024)
+
 	var received []byte
 	// we want to store the recieved data in a slice, but not initialize it yet, because we don't know how much data will be sent
 
@@ -52,8 +156,6 @@ func main() {
 		if n > 0 {
 			received = append(received, buf[:n]...)
 			// Append the received bytes to the slice
-			fmt.Println(string(buf[:n]))
-			// As long as there is bytes, keep reading
 		}
 		if err != nil && err != io.EOF {
 			log.Println("Read error:", err)
@@ -66,142 +168,32 @@ func main() {
 			// EOF indicates the client has closed the connection, matters for a client like nc where you manually close the connection
 			break
 		}
-		if strings.Contains(string(received), "\r\n\r\n") {
+		if bytes.Contains(received, []byte("\r\n\r\n")) {
 			// If we have received the full HTTP request, break
 			break
 		}
 	}
 
-	// Request Handling
-
-	// Created Bad Request function to avoid code duplication, since we have multiple places where we send a 400 Bad Request response
-	writebadRequest := func() {
-		body := "Bad Request"
-		response := fmt.Sprintf("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
-		_, err := conn.Write([]byte(response))
-		if err != nil {
-			log.Println("Write error:", err)
-			return
-		}
-	}
-
-	// Created OK Response function to avoid code duplication, since we have multiple places where we send a 200 OK response
-	writeokResponse := func() {
-		body := "Hello, World!"
-		response := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
-		_, err := conn.Write([]byte(response))
-		if err != nil {
-			log.Println("Write error:", err)
-			return
-		}
-	}
-
-	// Parse Request Line
-
-	requestLine := strings.Split(string(received), "\r\n")[0]
-	// Get request line from the received data, which is the first line of the HTTP request
-	requestParts := strings.Fields(requestLine)
-	// Split the request line into its components: method, path, and version
-
-	if len(requestParts) != 3 {
-		// If the request line does not have exactly 3 parts, it is invalid
-		writebadRequest()
-		return
-		// Send a 400 Bad Request response to the client
-
-	}
-
-	method, path, version := requestParts[0], requestParts[1], requestParts[2]
-	log.Printf("Method: %s, Path: %s, Version: %s\n", method, path, version)
-
-	// Parse Headers
-
-	requestHeaders := make(map[string]string)
-	// Create a map to hold the request headers
-	for _, line := range strings.Split(string(received), "\r\n")[1:] {
-		// Loop through the lines of the request, starting from the second line to parse headers
-		if line == "" {
-			break
-		}
-		// If we reach an empty line, we have reached the end of the headers
-		headerParts := strings.SplitN(line, ":", 2)
-		// split the header line into key and value, using ": " as the delimiter
-		if len(headerParts) == 2 {
-			key := strings.ToLower(headerParts[0])
-			// Get the header key, convert it to lowercase for consistency
-			value := strings.TrimSpace(headerParts[1])
-			// Clean up the header value by trimming whitespace
-			requestHeaders[key] = value
-			log.Printf("Header: %s: %s\n", key, value)
-		}
-		// Store the header key-value pair in the map, move to the next pair
-		if len(headerParts) != 2 {
-			log.Printf("Skipping malformed header line: %s\n", line)
-		}
-		// If the header line is malformed, print a message and skip it
-	}
-
-	// Parse Request Body
-
-	var requestBody []byte
-	// Make a slice to hold the request body, but do not initialize it yet, because we don't know how much data will be sent
-
-	headerEnd := strings.Index(string(received), "\r\n\r\n")
-	// Find the end of the headers in the received data
-	if headerEnd == -1 {
-		log.Println("Malformed request: no header-body separator found")
-		writebadRequest()
+	req, bodyStart, err := parseRequest(received)
+	// Parse the request and get the index of the start of the body
+	if err != nil {
+		log.Println("Parse error:", err)
+		writeBadRequest(conn)
+		// If there is an error parsing the request, send a 400 Bad Request response
 		return
 	}
 
-	contentLength := 0
-	if value, ok := requestHeaders["content-length"]; ok {
-		// value is a key in the requestHeaders map, ok is a boolean that indicates if the key was found
-		contentLength, err = strconv.Atoi(value)
-		// Get the content-length header value and convert it to an integer
-		if err != nil {
-			log.Println("Invalid Content-Length header:", value)
-			writebadRequest()
-			// If the content-length header is not present or invalid, assume no body
-			return
-		}
-	}
-
-	if contentLength < 0 {
-		log.Println("Invalid Content-Length header: negative value")
-		writebadRequest()
+	if err := readBody(conn, req, received[bodyStart:]); err != nil {
+		// Read the body of the request, passing in the data we have received after the headers
+		// err is the idiomatic way to handle errors in Go, we check if err is not nil, and if so, we log the error and send a 400 Bad Request response
+		log.Println("Read body error:", err)
+		writeBadRequest(conn)
 		return
 	}
 
-	const maxBodySize = 10 * 1024 * 1024 // 10 MB
-	if contentLength > maxBodySize {
-		log.Printf("Request body too large: %d bytes (max %d bytes)\n", contentLength, maxBodySize)
-		writebadRequest()
-		return
-	}
-	// If the content-length header is larger than the maximum allowed size, send a 400 Bad Request response to the client
-
-	have := received[headerEnd+4:]
-	// Get the data we have received so far after the headers, which is the start of the request body
-
-	requestBody = make([]byte, contentLength)
-	n := copy(requestBody, have)
-	// Copy the data we have received so far into the requestBody slice
-	if n < contentLength {
-		_, err := io.ReadFull(conn, requestBody[n:])
-		// Read the remaining data from the connection into the requestBody slice
-		if err != nil {
-			log.Println("Error reading request body:", err)
-			writebadRequest()
-			return
-		}
-	}
-
-	log.Printf("Body: %q (%d bytes)", requestBody, len(requestBody))
-	// Print the request body and its length
-
-	// If the request line is valid, send a 200 OK response to the client
-	writeokResponse()
-	log.Printf("Sent 200 OK response to client\n")
+	log.Printf("%s %s %s, body: %q", req.Method, req.Path, req.Version, req.Body)
+	// Log the request method, path, version, and body for debugging purposes
+	writeOKResponse(conn)
+	// Send a 200 OK response to the client if everything is successful
 
 }
